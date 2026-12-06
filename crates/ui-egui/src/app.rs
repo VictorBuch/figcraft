@@ -51,9 +51,13 @@ impl FigApp {
             windows: windows::Windows::default(),
             window_requests: Vec::new(),
             waiting: Vec::new(),
+            monitors: Vec::new(),
+            restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
             automation_roots: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
@@ -189,6 +193,7 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        crate::restore::keep(self, &ctx);
         // The injected batch was applied by the frame that took it. A discarded sizing pass keeps
         // its acknowledgement for the presented pass but never replays the input (its side effects
         // already happened and would otherwise duplicate).
@@ -392,6 +397,7 @@ impl FigApp {
                         LeftTab::Assets => i18n::tr("Assets"),
                         LeftTab::Plugins => i18n::tr("Plugins"),
                         LeftTab::Agent => i18n::tr("Agent"),
+                        LeftTab::Icons => i18n::tr("Icons"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     layers::left_panel(self, ui)
@@ -400,6 +406,7 @@ impl FigApp {
         self.ui.right_panel_rect = None;
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
+        self.ui.stroke_settings_button = None;
         if right_open {
             if !narrow {
                 let (x, grows) = edge(ui, false, right_w);
@@ -461,6 +468,8 @@ impl FigApp {
             self.panels_unsaved = false;
             self.services.save_prefs(&self.session.prefs);
         }
+        // First: Escape during a drag in the Local variables window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         present::show_pane(self, &ctx);
@@ -476,6 +485,7 @@ impl FigApp {
         style_picker::show(self, &ctx);
         crate::component_panel::prop_edit_window(self, &ctx);
         crate::layout_panel::show(self, &ctx);
+        crate::right::show_stroke_settings(self, &ctx);
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);

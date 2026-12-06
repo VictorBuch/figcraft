@@ -235,6 +235,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             }
         }
         "edit.paste" => paste(app, None, None),
+        "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
         }
@@ -269,7 +270,16 @@ fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
 
 /// Whether a menu id is available (registered in the engine or handled by the UI).
 pub fn available(id: &str) -> bool {
-    !id.is_empty() && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id)) && (PLUGINS_RUN || !is_plugin_command(id))
+    !id.is_empty()
+        && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id))
+        && (PLUGINS_RUN || !is_plugin_command(id))
+        && !platform_hides(id)
+}
+
+/// Commands this platform can't run, left out of its menus: the browser can neither start another
+/// app nor see the file it saves.
+fn platform_hides(id: &str) -> bool {
+    cfg!(target_arch = "wasm32") && id == "image.editInPhotoCraft"
 }
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
@@ -298,6 +308,9 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
                     separator(ui);
                     last_sep = true;
                 }
+                continue;
+            }
+            if platform_hides(m.id) {
                 continue;
             }
             last_sep = false;
@@ -569,6 +582,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Paste here"), "edit.paste"),
                         ("-", ""),
                         (tr("Select all"), "select.all"),
+                        (tr("Unlock all"), "object.unlockAll"),
                         ("-", ""),
                         (tr("Show/Hide UI"), "view.toggleUi"),
                         (tr("Zoom to fit"), "view.zoomFit"),
@@ -592,6 +606,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     entries.insert(at + 1, (label, "component.combineVariants"));
                 }
                 if images && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
+                    if crop && available("image.editInPhotoCraft") {
+                        entries.insert(at + 1, (tr("Edit in PhotoCraft"), "image.editInPhotoCraft"));
+                    }
                     entries.insert(at + 1, (tr("Vectorize"), "image.vectorize"));
                     if crop {
                         entries.insert(at + 1, (tr("Crop image"), "image.crop"));
@@ -607,6 +624,10 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")
                 {
                     entries[at] = (tr("Go to main component"), "component.goToMain");
+                }
+                // A component or component set has nothing to create (#892).
+                if app.session.doc().ok().is_some_and(|doc| !figcraft_engine::cmd::component::can_create(doc, &ids)) {
+                    entries.retain(|e| e.1 != "component.create");
                 }
                 // A right-clicked ruler guide (selected, with no layers) can be removed.
                 if !has_sel && app.session.ds().is_ok_and(|d| d.selected_guide().is_some()) {

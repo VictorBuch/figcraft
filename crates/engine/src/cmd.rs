@@ -89,6 +89,8 @@ fn registry() -> &'static Registry {
         list.extend(crate::keymap::specs());
         list.extend(text::specs());
         list.extend(crate::fonts::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        list.extend(crate::icons::specs());
         list.extend(styles::specs());
         list.extend(image::specs());
         list.extend(variables::specs());
@@ -125,6 +127,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::joined::specs());
         list.extend(crate::invite_links::specs());
         list.extend(crate::templates::specs());
+        list.extend(crate::restore::specs());
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
         list.extend(crate::board::specs());

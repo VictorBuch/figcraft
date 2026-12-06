@@ -36,6 +36,16 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     if let Some(op) = figcraft_engine::booleans::distinct_op(doc, id) {
         return op_icon(op);
     }
+    // A shape filled with a video shows the video mark.
+    let shape =
+        matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. });
+    if shape
+        && n.fills.iter().any(
+            |f| matches!(&f.kind, figcraft_color::PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image))),
+        )
+    {
+        return Icon::Video;
+    }
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
@@ -110,6 +120,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
     items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    // Icon libraries are downloaded, so the browser build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -181,6 +194,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Plugins => Some(tr("Plugins")),
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
+        LeftTab::Icons => Some(tr("Icons")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -227,6 +241,11 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             pages(app, ui);
             layers(app, ui);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        LeftTab::Icons => crate::icons_panel::show(app, ui),
+        // Never chosen in the browser build, which has no icon libraries.
+        #[cfg(target_arch = "wasm32")]
+        LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
     }
@@ -1087,8 +1106,9 @@ fn row_color(t: &Tokens, component: bool, shown: bool, normal: Color32, faded: C
     }
 }
 
-/// The pointer `p` over row `rects` = [row, padded row]: the drop zone it shows (-1 above, 0 into,
-/// 1 below), whether holding there should open the collapsed row, and whether the button was released.
+/// The pointer `p` over row `rects` = [row's slot, padded row]: the drop zone it shows (-1 above,
+/// 0 into, 1 below), whether holding there should open the collapsed row, and whether the button
+/// was released.
 fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, collapsed: bool, n: &figcraft_doc::Node) -> (i8, bool, bool) {
     let [r, rr] = rects;
     let mut open = false;
@@ -1101,11 +1121,14 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     } else {
         1
     };
+    // Mid-gap, where the rows' slots meet; the first and last rows' line stays in the list's view.
+    let clip = ui.clip_rect();
     let y = match zone {
         -1 => r.min.y,
         1 => r.max.y,
         _ => r.center().y,
-    };
+    }
+    .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
         ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
@@ -1611,10 +1634,18 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if resp.drag_started() && !crate::menus::dev_mode_refuses(app, "node.reparent") {
                 ui.data_mut(|d| d.insert_temp(drag_id, row.id));
             }
-            // In the row and in the list's view: a wide row runs on under the canvas (#1904), and a
-            // drag released there lands nowhere.
+            // A row takes drops over its slot: the row and half the gap on each side, so the rows
+            // meet and the gap just above a row drops above it, as in the reference app; the gaps
+            // took no drop at all (#3069). In the list's view: a wide row runs on under the canvas
+            // (#1904), and a drag released there lands nowhere; the first and last slots reach half
+            // a gap past it.
+            let half_gap = (pitch - ROW) / 2.0;
+            let slot = r.expand2(vec2(0.0, half_gap));
             let clip = ui.clip_rect();
-            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p) && clip.contains(p));
+            let in_slot = |p: egui::Pos2| {
+                slot.x_range().contains(p.x) && (slot.min.y..slot.max.y).contains(&p.y) && clip.expand2(vec2(0.0, half_gap)).contains(p)
+            };
+            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(in_slot);
             // What is inside the dragged layers, and inside an instance, takes no drop.
             refused |= over
                 && (doc.ancestors(row.id).iter().any(|a| moving.contains(a))
@@ -1622,11 +1653,10 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if dragging.is_some()
                 && !blocked(row.id)
                 && let Some(p) = ui.input(|i| i.pointer.hover_pos())
-                && r.contains(p)
-                && clip.contains(p)
+                && in_slot(p)
             {
                 let collapsed = row.has_kids && !app.ui.expanded.contains(&row.id);
-                let (zone, open, released) = drop_zone(ui, p, [r, rr], x0, row.id, collapsed, n);
+                let (zone, open, released) = drop_zone(ui, p, [slot, rr], x0, row.id, collapsed, n);
                 if open {
                     toggle = Some(row.id);
                 }

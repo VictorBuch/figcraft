@@ -154,7 +154,8 @@ over them) calls the plugin back, which redraws the widget; that click is one un
 moves the widget instead, and Shift- or Cmd-clicks only select. Each widget keeps its plugin's id
 and its state (a small JSON object) in its own layer data, so a saved file, a copy, an undo step or
 a live session carries the widget as it is, and a copy is a widget of its own. A widget whose
-plugin isn't installed stays as it was drawn; clicking it says the plugin is missing.
+plugin isn't installed stays as it was drawn; clicking it says the plugin is missing. Widgets work
+the same on boards, placed from the board toolbar's Actions palette or Plugins ▸ Widgets.
 
 **Panels from widgets (API 5).** As a Figma widget's click handler can show a plugin window, a
 widget's callback (a click, a field edit or a menu item) can show its plugin's panel with `ui_show`.
@@ -316,6 +317,8 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `version`, `description` | Optional text. A plugin published to a [directory](#plugin-directories) needs a `version` of one to four numbers (`1.2.0`), each version newer than the last. |
 | `author` | Optional: who made it, as you type it (64 characters at most); plugin directories show it. |
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
+| `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
+| `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
 | `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
@@ -325,6 +328,15 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it needs the user's approval (see [Reading the web](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
+
+## Reading images
+
+A plugin can't read files, but it can read the images the document holds: `image.data {image}` (the
+key a paint's `image` names in `node.get`) or `image.data {ids: [id], target?, index?}` (a layer's
+top image paint, or the one at `index`) returns `{image, format, width, height, bytes, data}`, where
+`data` is base64 of the original file, never re-encoded. It needs only read access. An image over
+about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
+back, keeping the paint's fill mode, crop and adjustments.
 
 ## What a plugin can't do
 

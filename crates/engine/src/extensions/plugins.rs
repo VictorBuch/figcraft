@@ -58,6 +58,9 @@ pub struct Runtime {
     /// The installed plugins or their settings changed since the app last saved the preferences
     /// (it saves them at once, so a crash keeps them).
     pub unsaved: bool,
+    /// Plugins installed or replaced this session: what was drawn from a plugin's files (its icon)
+    /// is drawn again when it changes.
+    pub installs: u64,
 }
 
 impl Runtime {
@@ -211,18 +214,49 @@ fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Re
     if !m.permissions.libraries.iter().any(|l| l == name) {
         return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
     }
+    let (file, own) = own_asset(s, m, name)?;
+    Ok((json!({"path": file.to_string_lossy()}), own))
+}
+
+/// File `name` in the `assets` folder of installed plugin `m` (never one a link there points at),
+/// and whether it is in the app's own install folder.
+fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std::path::PathBuf, bool), String> {
     let installed = s.prefs.plugins.iter().find(|p| p.manifest.id == m.id);
     let Some((p, folder)) = installed.and_then(|p| Some((p, std::path::Path::new(p.path.as_deref()?).parent()?))) else {
-        return Err(format!("{} was imported without its folder, so it has no libraries to enable", m.name));
+        return Err(format!("{} was imported without its folder, so it has no assets", m.name));
     };
     let assets = folder.join(crate::plugin_directory::ASSETS);
     let file = assets.join(name);
     let own = app_installed(s, p, &file);
     let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
     if as_app(own, || linked(&assets) || linked(&file)) {
-        return Err(format!("`{name}` is a link: {} can only enable library files in its own folder", m.name));
+        return Err(format!("`{name}` is a link: {} can only use files in its own folder", m.name));
     }
-    Ok((json!({"path": file.to_string_lossy()}), own))
+    Ok((file, own))
+}
+
+/// A plugin's icon, ready to draw.
+pub enum PluginIcon {
+    /// An SVG, imported alone into a document of its own: the document and its layer.
+    Vector(Box<figcraft_doc::Document>, figcraft_doc::NodeId),
+    /// A PNG file's bytes.
+    Picture(Vec<u8>),
+}
+
+/// The icon of installed plugin `id` (its manifest's `icon`), or `None` when it has none or it
+/// can't be read (missing, a link, too large, not a picture).
+pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
+    let m = &s.prefs.plugins.iter().find(|p| p.manifest.id == id)?.manifest;
+    let name = m.icon.as_deref()?;
+    let (file, own) = own_asset(s, m, name).ok()?;
+    let bytes = as_app(own, || crate::file_access::read_capped(&file, figcraft_plugin::bundle::MAX_ICON_BYTES as u64)).ok()?;
+    if !name.to_ascii_lowercase().ends_with(".svg") {
+        return Some(PluginIcon::Picture(bytes));
+    }
+    let mut doc = figcraft_doc::Document::new(&m.name);
+    let page = doc.current_page?;
+    let layer = figcraft_svg::import_svg(&mut doc, &bytes, page, 0.0, 0.0, &m.name).ok()?;
+    Some(PluginIcon::Vector(Box::new(doc), layer))
 }
 
 /// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
@@ -299,6 +333,21 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         let params: Value = serde_json::from_str(params).map_err(|e| format!("params for `{command}` aren't JSON: {e}"))?;
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
+        }
+        // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
+        if command == "image.data" {
+            let key = crate::cmd::image::data_key(self.s, &params).map_err(|e| e.to_string())?;
+            // A key the file doesn't hold is the command's to refuse.
+            if let Some(image) = self.s.doc().ok().and_then(|d| d.images.get(&key)) {
+                let len = usize::try_from(image.byte_len()).unwrap_or(usize::MAX);
+                // The reply without its data (with a longest format name: "webp" and "tiff" are
+                // both 4 bytes), then the data's base64, which JSON never escapes.
+                let shell = crate::cmd::image::data_reply(&key, "webp", image, len, String::new()).to_string().len();
+                let max = Limits::default().max_message;
+                if shell.saturating_add(len.div_ceil(3).saturating_mul(4)) > max {
+                    return Err(format!("the image is {len} bytes, too large for a reply of at most {max} bytes once encoded"));
+                }
+            }
         }
         let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
         let read_only = self.manifest.permissions.access == Access::Read;
@@ -609,6 +658,7 @@ pub(crate) fn register(s: &mut Session, entry: InstalledPlugin, wasm: Vec<u8>) -
     }
     close_panel(s, &id);
     s.plugins.unsaved = true;
+    s.plugins.installs += 1;
     let list = &mut s.prefs.plugins;
     match list.iter_mut().find(|x| x.manifest.id == id) {
         Some(slot) => {
@@ -809,7 +859,13 @@ fn manage(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("plugin.list", "List plugins", "{} → {plugins: [{id, name, version, main, permissions, commands, path, loaded}], last}", false, list),
+        spec!(
+            "plugin.list",
+            "List plugins",
+            "{} → {plugins: [{id, name, version, main, permissions, commands, icon, color, path, loaded}], last}",
+            false,
+            list
+        ),
         spec!(
             "plugin.import",
             "Import plugin from manifest…",
@@ -866,6 +922,12 @@ mod refusal_tests {
     }
 
     #[test]
+    fn read_only_plugin_can_read_image_bytes() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        assert!(refusal(&m, "image.data", &json!({"image": "k"})).is_none());
+    }
+
+    #[test]
     fn plugins_cannot_compare_against_a_saved_version() {
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm","permissions":{"access":"write"}}"#).unwrap();
         assert!(refusal(&m, "dev.compare", &json!({"version": "v1"})).is_some());
@@ -884,5 +946,53 @@ mod tests {
         let text = format!("{}{{\"pluginData\":{{\"{}x\":1}}}}{}", "{\"a\":".repeat(depth), crate::widgets::DATA_PREFIX, "}".repeat(depth));
         let v: Value = serde_json::from_str(&text).unwrap();
         assert!(writes_widget_data(&v, 0));
+    }
+
+    #[test]
+    fn an_image_too_large_for_a_reply_is_refused_before_it_is_encoded() {
+        use figcraft_plugin::Host as _;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let image = |signature: &[u8], len: usize| {
+            let mut b = signature.to_vec();
+            b.resize(len, 0);
+            figcraft_doc::ImageData::new(Arc::new(b), 1, 1)
+        };
+        let (png, tiff) = (|len| image(b"\x89PNG\r\n\x1a\n", len), |len| image(b"II*\0", len));
+        /// A store that fails the test if anything loads from it.
+        #[derive(Debug)]
+        struct NeverLoad;
+        impl figcraft_doc::ImageLoader for NeverLoad {
+            fn store_id(&self) -> u64 {
+                1
+            }
+            fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+                panic!("an oversized image was loaded")
+            }
+            fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+                panic!("an oversized image was loaded")
+            }
+        }
+        let max = Limits::default().max_message;
+        // The largest TIFF (the longest format name, with webp) whose whole reply fits.
+        let reply = |len: usize| {
+            r#"{"bytes":,"data":"","format":"tiff","height":1,"image":"t","width":1}"#.len() + len.to_string().len() + len.div_ceil(3) * 4
+        };
+        let fits = (0..=max / 4 * 3).rev().find(|&len| reply(len) <= max).unwrap();
+        let images = &mut s.doc_mut().unwrap().images;
+        images.insert("t".into(), tiff(fits));
+        images.insert("t+".into(), tiff(fits + 3));
+        // Its base64 alone is the whole limit, so the reply's other fields pass it.
+        images.insert("at".into(), png(max / 4 * 3));
+        let huge = figcraft_doc::ImageData::MAX_BYTES;
+        images.insert("lazy".into(), figcraft_doc::ImageData::lazy("lazy".into(), huge, 1, 1, Arc::new(NeverLoad)));
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
+        let fitted = host.call("image.data", r#"{"image":"t"}"#).unwrap();
+        assert!(fitted.contains(r#""format":"tiff""#) && fitted.len() <= max, "fits, fields and all");
+        for key in ["t+", "at", "lazy"] {
+            let refused = host.call("image.data", &json!({"image": key}).to_string());
+            assert!(refused.is_err_and(|why| why.contains("too large")), "{key}");
+        }
     }
 }

@@ -164,6 +164,7 @@ pub static MENU: &[MenuItem] = &[
     // FigCraft's own (in `OWN`): the way into crop mode that the Design panel also offers.
     m!("Object", "Crop image", "image.crop"),
     m!("Object", "Vectorize", "image.vectorize"),
+    m!("Object", "Edit in PhotoCraft", "image.editInPhotoCraft"),
     m!("Object", SEP, ""),
     m!("Object", "Bring to front", "arrange.front"),
     m!("Object", "Bring forward", "arrange.forward"),
@@ -187,6 +188,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Show/Hide selection", "object.toggleVisible"),
     m!("Object", "Lock/Unlock selection", "object.toggleLock"),
+    m!("Object", "Unlock all layers", "object.unlockAll"),
     m!("Object", "Hide other layers", "object.hideOthers"),
     m!("Object", "Collapse layers", "layers.collapseAll"),
     m!("Object", SEP, ""),
@@ -233,6 +235,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Text/Text direction", "Left to right", "text.directionLtr"),
     m!("Text/Text direction", "Right to left", "text.directionRtl"),
     m!("Text", SEP, ""),
+    // FigCraft's own (in `OWN`): math typed into text layers becomes its result.
+    m!("Text", "Replace math with result", "text.calculate"),
     m!("Text", "Missing fonts…", "text.missingFonts"),
     // Arrange
     m!("Arrange", "Align left", "align.left"),
@@ -312,14 +316,16 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 10] = [
+const OWN: [&str; 12] = [
     "edit.duplicateAsInstances",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
     "file.newBoard",
     "help.gettingStarted",
     "text.missingFonts",
+    "text.calculate",
     "image.crop",
+    "image.editInPhotoCraft",
     "text.directionAuto",
     "view.autoHideNavBar",
     "pref.liveDrag",

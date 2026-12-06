@@ -926,20 +926,31 @@ pub(crate) fn bind_variable(cmd: &str, doc: &mut Document, ids: &[NodeId], field
             }
         }
     }
+    use super::lists::{BoundList, list_binding, paint_binding_key};
+    // `fill` and `fills/0/color` name the same paint colour: binding through one replaces the other.
+    let slot = match list_binding(field) {
+        Some((l @ (BoundList::Fills | BoundList::Strokes), i, "color")) => Some((l == BoundList::Fills, i)),
+        _ => None,
+    };
     for i in ids {
         let n = doc.get_mut(*i)?;
+        let prev = match slot {
+            Some((fills, idx)) => paint_binding_key(n, fills, idx).and_then(|k| n.bound.get(k)).cloned(),
+            None => n.bound.get(field).cloned(),
+        };
+        let had = match slot {
+            Some((fills, idx)) => unbind_slot(n, fills, idx),
+            None => n.bound.remove(field).is_some(),
+        };
         match vid {
             Some(v) => {
-                if n.bound.get(field).map(String::as_str) != Some(v) {
+                if prev.as_deref() != Some(v) {
                     rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, true);
                 }
                 n.bound.insert(field.to_string(), v.to_string());
             }
-            None => {
-                if n.bound.remove(field).is_some() {
-                    rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
-                }
-            }
+            None if had => rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false),
+            None => {}
         }
     }
     Ok(())
@@ -1463,10 +1474,12 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         return;
     }
 
-    let bound: Vec<NodeId> = match only {
+    let mut bound: Vec<NodeId> = match only {
         Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())).collect(),
         None => doc.nodes().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect(),
     };
+    // Parents first: a bound size resizes the layers inside, whose own bindings then win (#3027).
+    bound.sort_by_cached_key(|i| doc.ancestors(*i).len());
     for id in bound {
         let modes = doc.modes_for(id);
         let scale = scale_of(doc, id);

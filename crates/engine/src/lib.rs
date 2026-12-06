@@ -22,9 +22,12 @@ pub mod events;
 mod extensions;
 pub mod fonts;
 pub mod guard;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod icons;
 pub mod keymap;
 pub mod measure;
 pub mod proto_run;
+pub mod restore;
 mod selection;
 mod sharing;
 pub use assets::components;
@@ -123,7 +126,10 @@ pub use derived::{changed_nodes, normalize};
 pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
-pub use prefs::{Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, clamp_ui_scale};
+pub use prefs::{
+    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
+    clamp_ui_scale,
+};
 pub use session::Forward;
 pub use view_state::ViewState;
 
@@ -168,6 +174,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// Session restore: the last run's session while it is on offer, online files on their way.
+    pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
@@ -221,6 +229,8 @@ mod auto_layout_move_tests;
 #[cfg(test)]
 mod autosave_tests;
 #[cfg(test)]
+mod avif_import_tests;
+#[cfg(test)]
 mod batch_continue_events_tests;
 #[cfg(test)]
 mod batch_rollback_tests;
@@ -272,6 +282,8 @@ mod board_tables_tests;
 mod board_tests;
 #[cfg(test)]
 mod board_tools_tests;
+#[cfg(test)]
+mod board_widgets_tests;
 #[cfg(test)]
 mod boolean_cap_tests;
 #[cfg(test)]
@@ -405,6 +417,8 @@ mod fig_import_tests;
 #[cfg(test)]
 mod fig_optical_size_tests;
 #[cfg(test)]
+mod fig_saved_size_tests;
+#[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
 mod finite_geometry_tests;
@@ -442,6 +456,10 @@ mod huge_stroke_tests;
 mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
+#[cfg(test)]
+mod image_data_tests;
+#[cfg(test)]
+mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
@@ -509,6 +527,8 @@ mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
 #[cfg(test)]
+mod live_library_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -516,6 +536,8 @@ mod live_share_tests;
 mod live_signal_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod live_upload_tests;
 #[cfg(test)]
 mod lock_behaviour_tests;
 #[cfg(test)]
@@ -530,6 +552,8 @@ mod masks_behaviour_tests;
 mod measure_tests;
 #[cfg(test)]
 mod menu_gaps_tests;
+#[cfg(test)]
+mod mind_map_handle_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
@@ -561,6 +585,8 @@ mod page_clipboard_tests;
 #[cfg(test)]
 mod page_copy_navigation_tests;
 #[cfg(test)]
+mod page_delete_neighbour_tests;
+#[cfg(test)]
 mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
@@ -576,6 +602,8 @@ mod panels_behaviour_tests;
 mod paste_missing_image_tests;
 #[cfg(test)]
 mod paste_over_tests;
+#[cfg(test)]
+mod paste_place_tests;
 #[cfg(test)]
 mod paste_sibling_tests;
 #[cfg(test)]
@@ -608,6 +636,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_icon_tests;
 #[cfg(test)]
 mod plugin_libraries_tests;
 #[cfg(test)]
@@ -654,6 +684,8 @@ mod reopen_tests;
 mod responsive_tests;
 #[cfg(test)]
 mod rest_slot_tests;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod retained_walk_tests;
 #[cfg(test)]
@@ -727,6 +759,8 @@ mod tests;
 #[cfg(test)]
 mod text_behaviour_tests;
 #[cfg(test)]
+mod text_calculate_tests;
+#[cfg(test)]
 mod text_fill_tests;
 #[cfg(test)]
 mod text_link_tests;
@@ -759,6 +793,8 @@ mod uno_codegen_tests;
 #[cfg(test)]
 mod uno_component_tests;
 #[cfg(test)]
+mod variable_edit_scope_tests;
+#[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]
 mod variable_tests;
@@ -776,6 +812,8 @@ mod variables_io_tests;
 mod variant_binding_import_tests;
 #[cfg(test)]
 mod variant_mode_switch_tests;
+#[cfg(test)]
+mod variant_scale_tests;
 #[cfg(test)]
 mod variant_shared_props_tests;
 #[cfg(test)]
@@ -819,6 +857,8 @@ mod xd_import_tests;
 
 #[cfg(test)]
 mod export_bounds_tests;
+#[cfg(test)]
+mod flatten_stroke_tests;
 #[cfg(test)]
 mod page_view_tests;
 #[cfg(test)]

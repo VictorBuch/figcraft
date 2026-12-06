@@ -90,7 +90,7 @@ impl FileSnapshot {
     }
 
     /// The document as written to the file at `path` (it opens on its opening page, library links
-    /// relative to its folder) and its thumbnail.
+    /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
         let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
@@ -98,6 +98,7 @@ impl FileSnapshot {
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
+        crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
         (doc, thumb)
     }
@@ -117,6 +118,12 @@ impl FileSnapshot {
         Ok(self.saved_as_of(s))
     }
 
+    /// `out`, the result of saving this snapshot, with a warning when the file couldn't record
+    /// every font its text uses ([`crate::fonts::records_every_font`]).
+    pub fn with_font_warning(&self, out: Value) -> Value {
+        with_font_warning(&self.doc, out)
+    }
+
     /// The bytes of this snapshot reached their destination some time after it was taken (a page
     /// hosting the browser build confirmed it stored them): the file is saved as of the snapshot,
     /// and edits made since stay unsaved, as [`save`](Self::save) leaves them. False (nothing
@@ -133,6 +140,10 @@ impl FileSnapshot {
 
     /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
     /// finds none.
+    ///
+    /// A branch tab can be edited while the file is written, so each is saved only as of its branch
+    /// in the snapshot: [`branch_tabs_saved`] would lose those edits. Its `versions_changed` stays,
+    /// as [`crate::branches::sync`] clears it once its versions are in the branch.
     fn saved_as_of(self, s: &mut Session) -> bool {
         let Some(ds) = self.tab(s) else { return false };
         // The history or branches may have changed since: then they still count as unsaved.
@@ -141,7 +152,12 @@ impl FileSnapshot {
         }
         ds.saved_doc = self.doc;
         ds.revision += 1;
-        branch_tabs_saved(s, self.uid);
+        for tab in &mut s.docs {
+            let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
+            if let Some(branch) = self.branches.iter().find(|b| b.id == *id) {
+                tab.saved_doc = branch.head.clone();
+            }
+        }
         true
     }
 }
@@ -167,7 +183,8 @@ fn refuse_overwriting_changes(on_disk: Option<&crate::library::Stamp>, path: &st
     }
 }
 
-/// The branch tabs of the file in tab `uid` were saved with it.
+/// The branch tabs of the file in tab `uid` were saved with it, as they are now (a save finishing
+/// later is [`FileSnapshot::saved_as_of`]).
 fn branch_tabs_saved(s: &mut Session, uid: u64) {
     for tab in s.docs.iter_mut().filter(|d| d.branch_of.as_ref().is_some_and(|(m, _)| *m == uid)) {
         tab.mark_saved();
@@ -214,7 +231,8 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         let bytes = FileSnapshot::of(ds).encode()?;
         // The download can still be refused: the caller marks the file saved once it was delivered.
         let name = format!("{}.figcraft", ds.doc.name);
-        return Ok(json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
+        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        return Ok(with_font_warning(&ds.doc, out));
     };
     check_destination(s, i, &path, overwrite)?;
     save_native(s, i, path, overwrite)
@@ -234,12 +252,23 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let snapshot = named_snapshot(ds, &path);
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
+    let snapshot_doc = snapshot.doc.clone();
     ds.doc = snapshot.doc;
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
     remember(s, &path);
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
+}
+
+/// `out`, a save's result, with a warning when the file couldn't record every font `doc` uses
+/// ([`crate::fonts::records_every_font`]).
+fn with_font_warning(doc: &Document, mut out: Value) -> Value {
+    if !crate::fonts::records_every_font(doc) {
+        out["warnings"] =
+            json!(["the file's font record may be incomplete: text is bound to font variables in more mode combinations than are checked"]);
+    }
+    out
 }
 
 /// The file of the active tab (with its branch tabs) now matches what was written or delivered.
@@ -356,9 +385,10 @@ impl CompletedNativeSave {
             }
             ds.note_on_disk();
         }
+        let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
         snapshot.saved_as_of(s);
         remember(s, &path);
-        json!({"path": path, "bytes": bytes})
+        out
     }
 }
 
