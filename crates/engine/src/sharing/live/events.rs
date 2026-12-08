@@ -496,9 +496,13 @@ impl Session {
         live.deferred.clear();
         live.stranded = None;
         let open_on = live.open_on.take();
+        let info = live.info.clone().filter(|_| !std::mem::replace(&mut live.remembered, true));
         self.live.send(id, merged);
         if let Some(layer) = open_on.filter(|_| self.tab() == Some(uid)) {
             self.live_open_on(layer);
+        }
+        if let Some(info) = info {
+            self.joined_record(&info, &info.file_name);
         }
     }
 
