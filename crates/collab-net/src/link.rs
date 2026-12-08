@@ -43,6 +43,16 @@ impl Active {
     }
 }
 
+/// [`probe`] each of `links` at once, each on a thread of its own: as long as the slowest one,
+/// not all of them together. A link whose thread can't start can't be told.
+fn probe_all(links: &[String], limits: &NetLimits) -> Vec<Option<Reach>> {
+    std::thread::scope(|scope| {
+        let checks: Vec<_> =
+            links.iter().map(|link| std::thread::Builder::new().name("probe".into()).spawn_scoped(scope, || probe(link, limits)).ok()).collect();
+        checks.into_iter().map(|check| check?.join().ok()).collect()
+    })
+}
+
 /// Whether the server of invite link `link` can be reached: it answers `/healthz` with `200` (a
 /// proxy in front of a server that's down says otherwise). When it doesn't, whether this computer has a
 /// network tells a server that is down from being offline, without asking anyone else.
@@ -51,12 +61,22 @@ fn probe(link: &str, limits: &NetLimits) -> Reach {
     if invite.as_ref().is_some_and(|invite| healthy(&invite.server, limits)) {
         Reach::Online
     } else {
-        unanswered(&[lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
+        let server = invite.as_ref().and_then(|i| route_to(&i.server.host));
+        unanswered(&[server, lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
     }
 }
 
-/// A server that didn't answer: down when this computer has a route of either family (`routes`)
-/// or the server is on this computer (`loopback`), else this computer is offline.
+/// The address the route to any of `host`'s (`host:port`) addresses leaves by, if this computer
+/// has one: a network with no default route still reaches a server on it.
+fn route_to(host: &str) -> Option<IpAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(host).ok()?.find_map(|addr| {
+        let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        route_ip(any, &[&addr.to_string()])
+    })
+}
+
+/// A server that didn't answer: down when this computer has a route (`routes`: to the server, or
+/// of either family) or the server is on this computer (`loopback`), else this computer is offline.
 fn unanswered(routes: &[Option<IpAddr>], loopback: bool) -> Reach {
     if loopback || routes.iter().any(Option::is_some) { Reach::ServerDown } else { Reach::NoNetwork }
 }
@@ -99,13 +119,16 @@ pub struct NetLink {
     libraries: Inbox,
     /// Background library requests are out.
     fetching: Arc<AtomicBool>,
+    /// Wakes the UI: also once background library requests are done, so what waited for them
+    /// (fetches a library notice asked for) goes at once, though the last request said nothing.
+    wake: Waker,
 }
 
 impl NetLink {
     /// `wake` is called (from network threads) whenever something arrives for the UI.
     pub fn new(wake: Waker) -> Self {
         let libraries = Inbox::new(wake.clone());
-        Self { limits: NetLimits::default(), sessions: Sessions::new(wake), guest: |c| c, libraries, fetching: Arc::default() }
+        Self { limits: NetLimits::default(), sessions: Sessions::new(wake.clone()), guest: |c| c, libraries, fetching: Arc::default(), wake }
     }
 
     /// With other transport limits.
@@ -329,8 +352,8 @@ impl LiveLink for NetLink {
         crate::fetch::http(url, method)
     }
 
-    fn probe(&mut self, link: &str) -> Option<Reach> {
-        Some(probe(link, &self.limits))
+    fn probe(&mut self, links: &[String]) -> Vec<Option<Reach>> {
+        probe_all(links, &self.limits)
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -338,7 +361,7 @@ impl LiveLink for NetLink {
         let (failed, failure) = (inbox.clone(), req.failure());
         let spawned = std::thread::Builder::new().name("server-request".into()).spawn(move || {
             let reply = match req {
-                NetRequest::Probe { link } => NetReply::Probe(Some(probe(&link, &limits))),
+                NetRequest::Probe { links } => NetReply::Probe(probe_all(&links, &limits)),
                 NetRequest::Plugins { server, req } => NetReply::Plugins(plugins(&server, req, &limits)),
                 NetRequest::Library { link, req } => NetReply::Library(manage::library(&link, req, &limits, CONNECT)),
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
@@ -355,11 +378,14 @@ impl LiveLink for NetLink {
         true
     }
 
-    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
-        if jobs.is_empty() || self.fetching.swap(true, Ordering::SeqCst) {
-            return;
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        if jobs.is_empty() {
+            return true;
         }
-        let (inbox, fetching, limits) = (self.libraries.clone(), self.fetching.clone(), self.limits);
+        if self.fetching.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let (inbox, fetching, limits, wake) = (self.libraries.clone(), self.fetching.clone(), self.limits, self.wake.clone());
         let spawned = std::thread::Builder::new().name("library-fetch".into()).spawn(move || {
             for (link, req) in jobs {
                 // A report's answer says nothing about the library (and an older server refuses it).
@@ -372,12 +398,17 @@ impl LiveLink for NetLink {
                     inbox.push(Event::Library { link, reply });
                 }
             }
+            // Done: the UI's next frame may send what waited (the last request may have been a
+            // report, whose answer wakes nothing).
             fetching.store(false, Ordering::SeqCst);
+            wake();
         });
+        // A thread that can't start isn't retried at once (the next check tries again).
         if let Err(e) = spawned {
             log::warn!("team libraries: can't start a thread: {e}");
             self.fetching.store(false, Ordering::SeqCst);
         }
+        true
     }
 
     fn remove(&mut self, session: SessionId, client: u32) -> Result<(), String> {
@@ -558,6 +589,32 @@ mod probe_tests {
         let listed = s.execute("collab.joinedFiles", &serde_json::json!({"refresh": true})).unwrap();
         assert_eq!(listed["files"][0]["reach"], "online", "{listed}");
         t.join().unwrap();
+    }
+
+    /// A refresh doesn't wait for one server before asking the next: these answer only once all
+    /// of them have been asked, so checked in turn the first would time out.
+    #[test]
+    fn servers_are_checked_at_once() {
+        let all_asked = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let links: Vec<String> = (0..3)
+            .map(|_| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = l.local_addr().unwrap();
+                let all_asked = all_asked.clone();
+                std::thread::spawn(move || {
+                    let (mut s, _) = l.accept().unwrap();
+                    let _ = s.read(&mut [0u8; 512]);
+                    all_asked.wait();
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK
+
+ok",
+                    );
+                });
+                link(addr)
+            })
+            .collect();
+        assert_eq!(probe_all(&links, &NetLimits::default()), vec![Some(Reach::Online); 3]);
     }
 
     #[test]

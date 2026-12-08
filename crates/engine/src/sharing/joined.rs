@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::live::{NetReply, NetRequest, Role, SessionInfo};
+use crate::live::{Live, NetReply, NetRequest, Role, SessionInfo};
 use crate::params::{req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
@@ -126,19 +126,20 @@ impl Session {
         for f in &self.prefs.joined_files {
             servers.entry(f.address.clone()).or_insert_with(|| f.link.clone());
         }
-        for (address, link) in servers {
-            // A check that can't be made says nothing, and what an earlier one said no longer
-            // stands: the list still shows. Only a request on its way goes up, for the command to
-            // run again with its answer.
-            match self.net(NetRequest::Probe { link }) {
-                Ok((NetReply::Probe(Some(reach)), _)) => {
-                    self.live.reach.insert(address, reach);
-                }
-                Err(e @ EngineError::Waiting) => return Err(e),
-                Ok(_) | Err(_) => {
-                    self.live.reach.remove(&address);
-                }
-            }
+        let (addresses, links): (Vec<String>, Vec<String>) = servers.into_iter().unzip();
+        // A check that can't be made says nothing, and what an earlier one said no longer stands:
+        // the list still shows. Only a request on its way goes up, for the command to run again
+        // with its answer.
+        let answers = match self.net(NetRequest::Probe { links }) {
+            Ok((NetReply::Probe(answers), _)) => answers,
+            Err(e @ EngineError::Waiting) => return Err(e),
+            Ok(_) | Err(_) => Vec::new(),
+        };
+        for (i, address) in addresses.into_iter().enumerate() {
+            match answers.get(i).copied().flatten() {
+                Some(reach) => self.live.reach.insert(address, reach),
+                None => self.live.reach.remove(&address),
+            };
         }
         Ok(())
     }
@@ -183,11 +184,15 @@ fn open_joined(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.openJoined";
     let i = s.joined_named(CMD, p)?;
     let Some(f) = s.prefs.joined_files.get(i).cloned() else { return Err(bad(CMD, "no such session")) };
-    // In it already: its tab comes to the front.
-    let open = s.live.iter().find(|l| l.status.active() && l.info.as_ref().is_some_and(|n| n.link == f.link)).and_then(|l| l.doc_uid);
-    if let Some(index) = open.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)) {
-        s.active = index;
-        return Ok(json!({"alreadyOpen": true, "document": index}));
+    // In it already: its tab comes to the front. On the way in (no welcome, or its file not
+    // synced yet): that join goes on, and no second one starts.
+    let same = |l: &&Live| l.status.active() && (l.joining.as_deref() == Some(f.link.as_str()) || l.info.as_ref().is_some_and(|n| n.link == f.link));
+    if let Some((id, uid, status)) = s.live.iter().find(same).map(|l| (l.id, l.doc_uid, l.status.id())) {
+        if let Some(index) = uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)) {
+            s.active = index;
+            return Ok(json!({"alreadyOpen": true, "document": index}));
+        }
+        return Ok(json!({"session": id, "status": status}));
     }
     let session = crate::live::start_join(s, CMD, &f.link, None, None, None)?;
     Ok(json!({"session": session, "status": "connecting"}))
@@ -196,6 +201,7 @@ fn open_joined(s: &mut Session, p: &Value) -> Result<Value> {
 fn forget_joined(s: &mut Session, p: &Value) -> Result<Value> {
     let i = s.joined_named("collab.forgetJoined", p)?;
     let f = s.prefs.joined_files.remove(i);
+    s.live.forgotten_previews.push(f.preview_key());
     s.live.unsaved = true;
     Ok(json!({"forgotten": true, "file": f.file, "address": f.address}))
 }
@@ -212,14 +218,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.openJoined",
             "Join session again",
-            "{file, address? (when sessions on several servers have that id)} → {session, status} or {alreadyOpen, document}: joins a session from `collab.joinedFiles` with the link it was joined with",
+            "{file, address? (when sessions on several servers have that id)} → {session, status} or {alreadyOpen, document}: joins a session from `collab.joinedFiles` with the link it was joined with; a join of it already on its way is returned instead of starting another",
             false,
             open_joined
         ),
         spec!(
             "collab.forgetJoined",
             "Forget joined session",
-            "{file, address?} → {forgotten, file, address}: takes it off this computer's list. The file stays on its server, and its link still works",
+            "{file, address?} → {forgotten, file, address}: takes it off this computer's list, and the app removes its cached preview. The file stays on its server, and its link still works",
             false,
             forget_joined
         ),

@@ -68,9 +68,11 @@ pub(crate) fn prune_previews(dir: &Path, files: &[JoinedFile]) {
     for e in entries.flatten() {
         let path = e.path();
         // Only a file named as these previews are: anything else there isn't this list's to remove.
-        let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        // A `.json.tmp` is what a write that never finished left behind (`write_private`), holding pixels too.
+        let Some(stem) = name.strip_suffix(".png").or_else(|| name.strip_suffix(".json.tmp")) else { continue };
         let ours = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ours && path.extension().is_some_and(|x| x == "png") && !files.iter().any(|f| f.preview_key() == stem) {
+        if ours && !files.iter().any(|f| f.preview_key() == stem) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -309,11 +311,31 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     if let Some(f) = forget {
         app.run("collab.forgetJoined", json!({"file": f.file, "address": f.address}));
         app.services.save_prefs(&app.session.prefs);
-        if let Some(dir) = dir {
-            let mut forgotten = app.ui.online.joined.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
-            forgotten.insert(f.preview_key());
-            let _ = std::fs::remove_file(preview_file(&dir, &f.preview_key()));
+    }
+}
+
+/// Remove the previews of sessions forgotten since the last frame, by any surface (the Home card,
+/// the control channel, an agent), so a forgotten document's pixels don't stay on disk.
+pub(crate) fn drop_forgotten(app: &mut FigApp) {
+    if app.session.live.forgotten_previews.is_empty() {
+        return;
+    }
+    let keys = std::mem::take(&mut app.session.live.forgotten_previews);
+    let dir = app.services.joined_previews_dir();
+    let state = &mut app.ui.online.joined;
+    for key in keys {
+        if let Some(dir) = &dir {
+            let mut forgotten = state.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
+            forgotten.insert(key.clone());
+            // The preview, and what an unfinished write of it left (`write_private`'s temp file).
+            let paths = [preview_file(dir, &key), dir.join(format!("{key}.json.tmp"))];
+            // Each is tried even when another fails (`count`, not `any`, which would stop at the first).
+            let failed = paths.iter().filter(|p| std::fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)).count() > 0;
+            // One that couldn't be removed is tried again next frame: its pixels mustn't stay.
+            if failed {
+                app.session.live.forgotten_previews.push(key.clone());
+            }
         }
-        app.ui.online.joined.pictures.remove(&f.preview_key());
+        state.pictures.remove(&key);
     }
 }

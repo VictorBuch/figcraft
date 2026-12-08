@@ -332,6 +332,13 @@ pub enum Event {
     Hosting(HostInfo),
     /// The server's answer to `collab.report`: kept, or why not.
     Reported(Option<String>),
+    /// The server says the team library the session's document enables as `library` (its id) was
+    /// published at `version`: when it is a library you added or checked and older here, it is
+    /// fetched at once in the background, without waiting for the next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// The answer to a team library request sent in the background
     /// ([`LiveLink::library_background`]) about the file behind share link `link`.
     Library {
@@ -370,8 +377,8 @@ impl Reach {
 /// a file there.
 #[derive(Clone, Debug)]
 pub enum NetRequest {
-    /// Whether the server of invite link `link` can be reached.
-    Probe { link: String },
+    /// Whether the servers of invite links `links` can be reached, all checked at once.
+    Probe { links: Vec<String> },
     /// To the plugin directory of the server at `server` (`ws://host:port/`, with `?key=…` to
     /// publish).
     Plugins { server: String, req: PluginReq },
@@ -409,7 +416,7 @@ impl NetRequest {
     /// How to answer that this request failed (and why).
     pub fn failure(&self) -> fn(String) -> NetReply {
         match self {
-            NetRequest::Probe { .. } => |_| NetReply::Probe(None),
+            NetRequest::Probe { .. } => |_| NetReply::Probe(Vec::new()),
             NetRequest::Plugins { .. } => |why| NetReply::Plugins(Err(why)),
             NetRequest::Library { .. } => |why| NetReply::Library(Err(why)),
             NetRequest::Upload(_) => |why| NetReply::Upload(Err(why)),
@@ -425,7 +432,7 @@ impl NetRequest {
     pub(crate) fn stands_for(&self, other: &NetRequest) -> bool {
         use std::mem::discriminant;
         match (self, other) {
-            (NetRequest::Probe { link: a }, NetRequest::Probe { link: b }) => a == b,
+            (NetRequest::Probe { links: a }, NetRequest::Probe { links: b }) => a == b,
             (NetRequest::Plugins { server: a, req: x }, NetRequest::Plugins { server: b, req: y }) => a == b && discriminant(x) == discriminant(y),
             (NetRequest::Library { link: a, req: x }, NetRequest::Library { link: b, req: y }) => a == b && discriminant(x) == discriminant(y),
             (NetRequest::Upload(a), NetRequest::Upload(b)) => a.server == b.server,
@@ -445,8 +452,9 @@ impl NetRequest {
 /// The answer to a [`NetRequest`] (an error: the server couldn't be reached or refused).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetReply {
-    /// `None`: it can't be told from here (the browser).
-    Probe(Option<Reach>),
+    /// One answer per link, in order; a missing one or `None`: it can't be told from here (the
+    /// browser).
+    Probe(Vec<Option<Reach>>),
     Plugins(std::result::Result<PluginReply, String>),
     Library(std::result::Result<LibraryReply, String>),
     /// The new links, when some were asked for.
@@ -585,8 +593,11 @@ pub trait LiveLink: Send {
         Err(NO_TEAM_LIBRARIES.into())
     }
     /// Send library requests `(link, request)` in the background, in order; each answer arrives as
-    /// [`Event::Library`]. Ignored while an earlier call's requests are still out.
-    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) {}
+    /// [`Event::Library`]. Ignored while an earlier call's requests are still out: then false, and
+    /// a caller that must be answered calls again later.
+    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) -> bool {
+        true
+    }
     /// One request to the plugin directory of the server at `server` (`ws://host:port/`, with
     /// `?key=…` to publish); waits for the answer (a few seconds at most when it can't be
     /// reached). Errors never echo the key.
@@ -618,15 +629,15 @@ pub trait LiveLink: Send {
     fn share(&mut self, _server: &str, _file: &str, _owner: &str, _revoke: &[String], _create: bool) -> std::result::Result<Option<Shared>, String> {
         Err(NO_HOSTING.into())
     }
-    /// Whether the server of invite link `link` can be reached ([`NetRequest::Probe`]); waits, a
-    /// few seconds at most. `None`: it can't be told from here.
-    fn probe(&mut self, _link: &str) -> Option<Reach> {
-        None
+    /// Whether the servers of invite links `links` can be reached ([`NetRequest::Probe`]); waits
+    /// a few seconds at most, however many there are. See [`NetReply::Probe`].
+    fn probe(&mut self, _links: &[String]) -> Vec<Option<Reach>> {
+        Vec::new()
     }
     /// Send `req` and wait for the answer (through the methods above).
     fn request(&mut self, req: NetRequest) -> NetReply {
         match req {
-            NetRequest::Probe { link } => NetReply::Probe(self.probe(&link)),
+            NetRequest::Probe { links } => NetReply::Probe(self.probe(&links)),
             NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(self.share(&server, &file, &owner, &revoke, create)),
             NetRequest::Plugins { server, req } => NetReply::Plugins(self.plugins(&server, req)),
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),

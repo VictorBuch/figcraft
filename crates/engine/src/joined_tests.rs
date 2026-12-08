@@ -23,6 +23,11 @@ fn session() -> (Session, Arc<Mutex<Script>>) {
 /// Joined the session of a file called `name`.
 fn join(s: &mut Session, script: &Arc<Mutex<Script>>, name: &str) {
     s.execute("collab.join", &json!({"link": LINK})).unwrap();
+    welcome(s, script, name);
+}
+
+/// The server welcomes the session started last (again, after a reconnect) and sends its file.
+fn welcome(s: &mut Session, script: &Arc<Mutex<Script>>, name: &str) {
     let mut doc = Document::new(name);
     doc.repair();
     let mut server = Server::new(doc, "t", Limits::default());
@@ -69,6 +74,23 @@ fn a_remembered_session_joins_with_its_link_or_comes_to_the_front() {
 }
 
 #[test]
+fn a_remembered_session_on_its_way_in_isnt_joined_twice() {
+    let (mut s, script) = session();
+    join(&mut s, &script, "Team file");
+    s.execute("collab.leave", &json!({})).unwrap();
+    let joins = script.lock().unwrap().joined.len();
+    let first = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    // Clicked again before the welcome, and again after it but before the file synced.
+    let again = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    assert_eq!(again["session"], first["session"]);
+    script.lock().unwrap().events.push(Event::Welcome { info: info(Role::Guest, 2), peers: vec![] });
+    s.live_poll();
+    let after_welcome = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    assert_eq!(after_welcome["session"], first["session"]);
+    assert_eq!(script.lock().unwrap().joined.len(), joins + 1, "one connection for the one file");
+}
+
+#[test]
 fn a_confined_agent_joins_again_only_on_an_allowed_server() {
     let (mut s, script) = session();
     join(&mut s, &script, "Team file");
@@ -91,9 +113,21 @@ fn forgetting_takes_it_off_the_list() {
     let (mut s, script) = session();
     join(&mut s, &script, "Team file");
     s.live.unsaved = false;
+    let key = s.prefs.joined_files[0].preview_key();
     s.execute("collab.forgetJoined", &json!({"file": "f"})).unwrap();
     assert!(s.prefs.joined_files.is_empty() && s.live.unsaved);
+    assert!(s.live.forgotten_previews.contains(&key), "its preview is for the app to remove, whoever forgot it");
     assert!(s.execute("collab.forgetJoined", &json!({"file": "f"})).is_err());
+}
+
+#[test]
+fn a_session_forgotten_while_youre_in_it_stays_forgotten_after_a_reconnect() {
+    let (mut s, script) = session();
+    join(&mut s, &script, "Team file");
+    s.execute("collab.forgetJoined", &json!({"file": "f"})).unwrap();
+    // The connection drops and comes back: the welcome and the file arrive again.
+    welcome(&mut s, &script, "Team file");
+    assert!(s.prefs.joined_files.is_empty(), "forgetting holds for the session you're still in");
 }
 
 #[test]
